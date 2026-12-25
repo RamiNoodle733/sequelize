@@ -3708,5 +3708,97 @@ describe(Support.getTestDialectTeaser('BelongsToMany'), () => {
       expect(orderGoods.length).to.equal(2);
       expect(firstGood.orderGood.isUpsell).to.be.not.equal(secondGood.orderGood.isUpsell);
     });
+
+    describe('when several through rows link the same source and target', () => {
+      beforeEach(async function () {
+        this.Tag = this.sequelize.define('tag', { name: DataTypes.STRING });
+        this.Note = this.sequelize.define('note', { text: DataTypes.STRING });
+        this.Good.hasMany(this.Tag);
+        this.Order.hasMany(this.Note);
+
+        await this.sequelize.sync({ force: true });
+
+        this.order = await this.Order.create({ id: 1 });
+        await this.Good.create({ id: 1, name: 'Drink' });
+        await this.OrderItem.bulkCreate([
+          { id: 1, orderId: 1, goodId: 1, isUpsell: false },
+          { id: 2, orderId: 1, goodId: 1, isUpsell: true },
+        ]);
+        await this.Tag.bulkCreate([
+          { id: 1, goodId: 1, name: 'cold' },
+          { id: 2, goodId: 1, name: 'sweet' },
+        ]);
+        await this.Note.bulkCreate([
+          { id: 1, orderId: 1, text: 'urgent' },
+          { id: 2, orderId: 1, text: 'gift' },
+        ]);
+      });
+
+      function getThroughRows(instances, throughName) {
+        return instances
+          .map(instance => [instance.id, instance[throughName].id, instance[throughName].isUpsell])
+          .sort((a, b) => a[1] - b[1]);
+      }
+
+      const expectedThroughRows = [
+        [1, 1, false],
+        [1, 2, true],
+      ];
+
+      it('includes the target once per through row', async function () {
+        const orders = await this.Order.findAll({ include: ['goods'] });
+        expect(orders).to.have.length(1);
+        expect(getThroughRows(orders[0].goods, 'orderitem')).to.deep.equal(expectedThroughRows);
+
+        const limitedOrders = await this.Order.findAll({ include: ['goods'], limit: 1 });
+        expect(limitedOrders).to.have.length(1);
+        expect(getThroughRows(limitedOrders[0].goods, 'orderitem')).to.deep.equal(
+          expectedThroughRows,
+        );
+
+        const good = await this.Good.findOne({ include: ['orders'] });
+        expect(getThroughRows(good.orders, 'orderitem')).to.deep.equal(expectedThroughRows);
+      });
+
+      it('does not duplicate items when sibling and nested associations are included too', async function () {
+        const order = await this.Order.findOne({
+          include: ['notes', { association: 'goods', include: ['tags'] }],
+        });
+
+        expect(order.notes.map(note => note.id).sort()).to.deep.equal([1, 2]);
+        expect(getThroughRows(order.goods, 'orderitem')).to.deep.equal(expectedThroughRows);
+        for (const good of order.goods) {
+          expect(good.tags.map(tag => tag.id).sort()).to.deep.equal([1, 2]);
+        }
+      });
+
+      it('includes the target once per through row when the key of the through model is not requested', async function () {
+        const order = await this.Order.findOne({
+          include: [{ association: 'goods', through: { attributes: ['isUpsell'] } }],
+        });
+
+        expect(order.goods.map(good => good.orderitem.isUpsell).sort()).to.deep.equal([
+          false,
+          true,
+        ]);
+      });
+
+      it('includes the target only once when no attribute of the through model is requested', async function () {
+        const order = await this.Order.findOne({
+          include: [{ association: 'goods', through: { attributes: [] } }],
+        });
+
+        expect(order.goods).to.have.length(1);
+      });
+
+      it('returns the target once per through row in the getter when another association is included', async function () {
+        const goods = await this.order.getGoods({ include: ['tags'] });
+
+        expect(getThroughRows(goods, 'orderGood')).to.deep.equal(expectedThroughRows);
+        for (const good of goods) {
+          expect(good.tags.map(tag => tag.id).sort()).to.deep.equal([1, 2]);
+        }
+      });
+    });
   });
 });

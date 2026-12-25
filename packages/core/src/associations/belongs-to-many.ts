@@ -544,6 +544,8 @@ Add your own primary key to the through model, on different attributes than the 
         required: true,
         paranoid: options?.through?.paranoid ?? true,
         where: throughWhere,
+        // makes sure one item is returned per through row, even if the user includes other associations
+        _isThroughOfRoot: true,
       }),
     );
 
@@ -1043,6 +1045,9 @@ export interface ThroughOptions<ThroughModel extends Model> {
    *
    * This option only works if the model already has a Primary Key,
    * as the unique constraint will not be added if the foreign keys are already part of the composite primary key.
+   *
+   * If the same source and target are linked by more than one through row, including the association
+   * returns the target once per through row, unless the include uses `through: { attributes: [] }`.
    *
    * @default true
    */

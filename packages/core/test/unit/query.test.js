@@ -99,6 +99,53 @@ describe('AbstractQuery', () => {
       ]);
     });
 
+    it('identifies the items of a belongsToMany include by their through row too', () => {
+      const User = sequelize.define('User', {});
+      const Item = sequelize.define('Item', {});
+      const Ownership = sequelize.define('Ownership', {
+        id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+      });
+
+      const association = User.belongsToMany(Item, {
+        as: 'items',
+        through: { model: Ownership, unique: false },
+      });
+
+      const through = {
+        model: Ownership,
+        as: 'Ownership',
+        association: { isSingleAssociation: true },
+      };
+      const includeOptions = {
+        model: User,
+        includeMap: {
+          items: { model: Item, association, through, includeMap: { Ownership: through } },
+        },
+      };
+
+      const getRow = (itemId, ownershipId) => ({
+        id: 1,
+        'items.id': itemId,
+        'items.Ownership.id': ownershipId,
+      });
+
+      // The keys of the first two rows are the same once concatenated.
+      // The last row is a duplicate, as produced by the join of a sibling association.
+      const rows = [getRow(1, 11), getRow(11, 1), getRow(1, 2), getRow(1, 11)];
+      const result = AbstractQuery._groupJoinData(rows, includeOptions, { checkExisting: true });
+
+      expect(result).to.deep.equal([
+        {
+          id: 1,
+          items: [
+            { id: 1, Ownership: { id: 11 } },
+            { id: 11, Ownership: { id: 1 } },
+            { id: 1, Ownership: { id: 2 } },
+          ],
+        },
+      ]);
+    });
+
     it('should hash second nested set correctly, when primary is a Buffer', () => {
       const Team = sequelize.define('team', {
         id: {

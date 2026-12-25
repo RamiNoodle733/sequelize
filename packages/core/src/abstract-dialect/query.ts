@@ -18,7 +18,7 @@
 import isEmpty from 'lodash/isEmpty';
 import { randomUUID } from 'node:crypto';
 import NodeUtil from 'node:util';
-import type { Association } from '../associations';
+import type { Association, BelongsToManyAssociation } from '../associations';
 import { QueryTypes } from '../enums';
 import type { BuildOptions, IncludeOptions, Model, ModelStatic } from '../model';
 import type { Sequelize } from '../sequelize';
@@ -58,6 +58,11 @@ interface IncludeOptionsWithMap extends IncludeOptions {
    * Map of child include name -> include options for constant-time lookups.
    */
   includeMap?: Record<string, IncludeOptionsWithMap | undefined>;
+  /**
+   * Set by the getter of BelongsToMany associations on the include that loads the through rows:
+   * each through row then produces its own root item.
+   */
+  _isThroughOfRoot?: boolean;
 }
 
 /**
@@ -129,6 +134,8 @@ type metaEntry = {
   uniqueKeyAttributes: readonly string[];
   /** Fully-qualified row keys used to compute the hash for this prefix. */
   hashAttributeRowKeys: readonly string[];
+  /** Fully-qualified row keys identifying the through row of a BelongsToMany include. */
+  throughRowKeys: readonly string[];
 };
 
 /**
@@ -245,6 +252,75 @@ function buildHashAttributeRowKeys(
   const rowKeyPrefix = prefixId ? `${prefixId}.` : '';
 
   return attributeNames.map(attributeName => `${rowKeyPrefix}${attributeName}`);
+}
+
+/**
+ * Builds the list of fully-qualified row keys that identify the through row of a BelongsToMany include.
+ *
+ * Several through rows can link the same source and target when the through model has its own primary key.
+ * Each of them must produce its own item, so their primary key has to be part of the identity of the item.
+ *
+ * @param prefixId - Dotted path to the include prefix (e.g., "user.projects").
+ * @param include - The include at that prefix.
+ * @returns The row keys, or an empty array if the source and the target already identify the through row.
+ */
+function buildThroughRowKeys(
+  prefixId: string,
+  include: IncludeOptionsWithMap | undefined,
+): readonly string[] {
+  const association = extractAssociation(include?.association);
+  const through = include?.through as IncludeOptionsWithMap | undefined;
+  if (association?.associationType !== 'BelongsToMany' || !through?.model) {
+    return [];
+  }
+
+  const { foreignKey, otherKey } = association as BelongsToManyAssociation;
+  const primaryKeyAttributes = [...through.model.modelDefinition.primaryKeysAttributeNames];
+  if (primaryKeyAttributes.every(name => name === foreignKey || name === otherKey)) {
+    return [];
+  }
+
+  return buildHashAttributeRowKeys(`${prefixId}.${through.as}`, primaryKeyAttributes, []);
+}
+
+/**
+ * Builds the list of fully-qualified row keys that identify the through row each root item was loaded from,
+ * when the query was made by the getter of a BelongsToMany association.
+ *
+ * @param rootInclude - The root include options.
+ * @returns The row keys, or an empty array for any other query.
+ */
+function buildRootThroughRowKeys(rootInclude: RootIncludeOptions): readonly string[] {
+  for (const [as, include] of Object.entries(rootInclude.includeMap ?? {})) {
+    if (include?._isThroughOfRoot && include.model) {
+      return buildHashAttributeRowKeys(
+        as,
+        [...include.model.modelDefinition.primaryKeysAttributeNames],
+        [],
+      );
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Generates the part of an item's hash that identifies its through row.
+ * It is serialized so that it cannot be confused with the key of the item that precedes it.
+ *
+ * If the key of the through row was not selected (`through: { attributes: [] }`),
+ * the result is the same for all rows, and items are only identified by their own key.
+ *
+ * @param row - The current raw row.
+ * @param throughRowKeys - The row keys that identify the through row.
+ * @returns The hash part, or an empty string if there is no through row to identify.
+ */
+function getThroughHash(row: Record<string, unknown>, throughRowKeys: readonly string[]): string {
+  if (throughRowKeys.length === 0) {
+    return '';
+  }
+
+  return JSON.stringify(throughRowKeys.map(key => stringify(row[key])));
 }
 
 /**
@@ -683,7 +759,8 @@ function getHash(model: ModelStatic, row: Record<string, unknown>): string {
  * Returns or computes the `HashEntry` for the given dotted include prefix.
  *
  * The hash of an item is defined as `parentHash + prefix + attributeValues`, where
- * `attributeValues` are the PK or unique key values at this prefix. This makes each
+ * `attributeValues` are the PK or unique key values at this prefix, followed by the PK values
+ * of the through row if the include is a BelongsToMany association. This makes each
  * child's hash dependent on its parent, preventing collisions across siblings.
  *
  * @param prefix - The dotted include prefix (empty string for root).
@@ -774,7 +851,7 @@ function getHashesForPrefix(
 
   const hash = hashParts.join('');
   const result: HashEntry = {
-    itemHash: parentHashValue + hash,
+    itemHash: parentHashValue + hash + getThroughHash(currentRow, prefixInfo?.throughRowKeys ?? []),
     parentHash: parentHashValue,
   };
   cache.set(prefix, result);
@@ -1342,6 +1419,7 @@ export class AbstractQuery {
     let keyMeta: metaEntry[] = [];
     let prefixMeta = new Map<string, metaEntry>();
     const checkExisting = options.checkExisting;
+    const rootThroughRowKeys = checkExisting ? buildRootThroughRowKeys(includeOptions) : [];
 
     // eslint-disable-next-line unicorn/no-new-array -- we want a fixed length array here for optimization at scale
     const results: Array<Record<string, unknown>> = checkExisting ? [] : new Array(rowsLength);
@@ -1408,6 +1486,7 @@ export class AbstractQuery {
             primaryKeyAttributes,
             uniqueKeyAttributes,
             hashAttributeRowKeys,
+            throughRowKeys: buildThroughRowKeys(prefixId, includeForKey),
           };
 
           keyMeta.push(metaEntry);
@@ -1421,7 +1500,7 @@ export class AbstractQuery {
       let topExistsForRow = false;
 
       if (checkExisting) {
-        topHash = getHash(includeOptions.model, row);
+        topHash = getHash(includeOptions.model, row) + getThroughHash(row, rootThroughRowKeys);
         prefixHashCache = new Map<string, HashEntry>();
         const rootEntry: HashEntry = { itemHash: topHash, parentHash: null };
         prefixHashCache.set('', rootEntry);
